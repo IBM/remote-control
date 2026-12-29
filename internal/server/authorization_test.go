@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/IBM/remote-control/internal/common/config"
 	"github.com/IBM/remote-control/internal/common/types"
@@ -334,6 +335,220 @@ func TestPollRequiresApproval(t *testing.T) {
 	approveAuth(t, srv, sess.ID, reg.ClientID, types.PermissionReadOnly)
 	if w := serveWithAuth(t, srv, http.MethodGet, target, nil, "alice", types.AuthModeMTLS); w.Code != http.StatusOK {
 		t.Errorf("expected 200 for approved client poll, got %d", w.Code)
+	}
+}
+
+/* --- Host-only session and output routes ------------------------------- */
+
+func TestCreateSessionByNonHostForbidden(t *testing.T) {
+	srv := newAuthTestServer(t)
+
+	w := serveWithAuth(t, srv, http.MethodPost, "/sessions",
+		types.CreateSessionRequest{Name: "attacker"}, "attacker", types.AuthModeMTLS)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for non-host creating a session, got %d", w.Code)
+	}
+
+	// The host identity may create sessions.
+	createSessionAuth(t, srv, types.HostClientID, types.AuthModeMTLS)
+}
+
+func TestCreateSessionWithExistingIDConflict(t *testing.T) {
+	srv := newAuthTestServer(t)
+	sess := createSessionAuth(t, srv, types.HostClientID, types.AuthModeMTLS)
+
+	// A non-host is stopped at the host check before the duplicate check.
+	w := serveWithAuth(t, srv, http.MethodPost, "/sessions",
+		types.CreateSessionRequest{ID: sess.ID, Name: "hijacked"}, "attacker", types.AuthModeMTLS)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for non-host recreating an existing session, got %d", w.Code)
+	}
+
+	// Even the host may not overwrite a live session.
+	w = serveWithAuth(t, srv, http.MethodPost, "/sessions",
+		types.CreateSessionRequest{ID: sess.ID, Name: "hijacked"}, types.HostClientID, types.AuthModeMTLS)
+	if w.Code != http.StatusConflict {
+		t.Errorf("expected 409 for recreating an existing session, got %d", w.Code)
+	}
+
+	stored, err := srv.store.Get(sess.ID)
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if stored.Info.Name != "test" {
+		t.Errorf("expected original session preserved, got name %q", stored.Info.Name)
+	}
+}
+
+func TestListSessionsByNonHostForbidden(t *testing.T) {
+	srv := newAuthTestServer(t)
+	createSessionAuth(t, srv, types.HostClientID, types.AuthModeMTLS)
+
+	w := serveWithAuth(t, srv, http.MethodGet, "/sessions", nil, "stranger", types.AuthModeMTLS)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for non-host listing sessions, got %d", w.Code)
+	}
+
+	if w := serveWithAuth(t, srv, http.MethodGet, "/sessions", nil, types.HostClientID, types.AuthModeMTLS); w.Code != http.StatusOK {
+		t.Errorf("expected 200 for host listing sessions, got %d", w.Code)
+	}
+}
+
+func TestDeleteSessionByNonHostForbidden(t *testing.T) {
+	srv := newAuthTestServer(t)
+	sess := createSessionAuth(t, srv, types.HostClientID, types.AuthModeMTLS)
+
+	w := serveWithAuth(t, srv, http.MethodDelete, "/sessions/"+sess.ID, nil, "attacker", types.AuthModeMTLS)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for non-host deleting a session, got %d", w.Code)
+	}
+	if _, err := srv.store.Get(sess.ID); err != nil {
+		t.Errorf("session must survive a forbidden delete: %v", err)
+	}
+
+	if w := serveWithAuth(t, srv, http.MethodDelete, "/sessions/"+sess.ID, nil, types.HostClientID, types.AuthModeMTLS); w.Code != http.StatusNoContent {
+		t.Errorf("expected 204 for host deleting a session, got %d", w.Code)
+	}
+}
+
+func TestPatchSessionByNonHostForbidden(t *testing.T) {
+	srv := newAuthTestServer(t)
+	sess := createSessionAuth(t, srv, types.HostClientID, types.AuthModeMTLS)
+
+	w := serveWithAuth(t, srv, http.MethodPatch, "/sessions/"+sess.ID,
+		types.PatchSessionRequest{ExitCode: 0}, "stranger", types.AuthModeMTLS)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for non-host completing a session, got %d", w.Code)
+	}
+	if stored, err := srv.store.Get(sess.ID); err != nil || stored.Info.Status != types.SessionStatusActive {
+		t.Errorf("session must stay active after a forbidden patch: status=%v err=%v", stored, err)
+	}
+
+	w = serveWithAuth(t, srv, http.MethodPatch, "/sessions/"+sess.ID,
+		types.PatchSessionRequest{ExitCode: 0}, types.HostClientID, types.AuthModeMTLS)
+	if w.Code != http.StatusOK {
+		t.Errorf("expected 200 for host completing a session, got %d", w.Code)
+	}
+}
+
+func TestAppendOutputByNonHostForbidden(t *testing.T) {
+	srv := newAuthTestServer(t)
+	sess := createSessionAuth(t, srv, types.HostClientID, types.AuthModeMTLS)
+	reg := registerClientAuth(t, srv, sess.ID, "viewer", types.AuthModeMTLS)
+	approveAuth(t, srv, sess.ID, reg.ClientID, types.PermissionReadOnly)
+
+	chunk := types.OutputChunk{Stream: types.StreamStdout, Data: []byte("FAKE-OUTPUT-FROM-REJECTED")}
+	w := serveWithAuth(t, srv, http.MethodPost, "/sessions/"+sess.ID+"/output", chunk, "rejected", types.AuthModeMTLS)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for non-host appending output, got %d", w.Code)
+	}
+
+	// The forged chunk must not reach (or be buffered for) approved viewers.
+	poll := serveWithAuth(t, srv, http.MethodGet,
+		fmt.Sprintf("/sessions/%s/%d/poll?client_id=%s", sess.ID, types.WSMessageOutput, reg.ClientID), nil, "viewer", types.AuthModeMTLS)
+	if poll.Code != http.StatusOK {
+		t.Fatalf("viewer poll: expected 200, got %d", poll.Code)
+	}
+	var pollResp types.PollResponse
+	if err := json.NewDecoder(poll.Body).Decode(&pollResp); err != nil {
+		t.Fatalf("decode poll: %v", err)
+	}
+	if len(pollResp.Elements) != 0 {
+		t.Errorf("expected no output from non-host append, got %d elements", len(pollResp.Elements))
+	}
+
+	// The host's own output still flows.
+	w = serveWithAuth(t, srv, http.MethodPost, "/sessions/"+sess.ID+"/output",
+		types.OutputChunk{Stream: types.StreamStdout, Data: []byte("real output")}, types.HostClientID, types.AuthModeMTLS)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("expected 204 for host appending output, got %d", w.Code)
+	}
+}
+
+func TestSessionRoutesAllowedInNoneMode(t *testing.T) {
+	srv := newAuthTestServer(t)
+
+	w := serveWithAuth(t, srv, http.MethodPost, "/sessions",
+		types.CreateSessionRequest{Name: "none"}, "anonymous", types.AuthModeNone)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201 in none-mode, got %d", w.Code)
+	}
+	var sess types.SessionInfo
+	if err := json.NewDecoder(w.Body).Decode(&sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+
+	if w := serveWithAuth(t, srv, http.MethodGet, "/sessions", nil, "anonymous", types.AuthModeNone); w.Code != http.StatusOK {
+		t.Errorf("expected 200 listing in none-mode, got %d", w.Code)
+	}
+	if w := serveWithAuth(t, srv, http.MethodPost, "/sessions/"+sess.ID+"/output",
+		types.OutputChunk{Stream: types.StreamStdout, Data: []byte("hi")}, "anonymous", types.AuthModeNone); w.Code != http.StatusNoContent {
+		t.Errorf("expected 204 appending output in none-mode, got %d", w.Code)
+	}
+	if w := serveWithAuth(t, srv, http.MethodPatch, "/sessions/"+sess.ID,
+		types.PatchSessionRequest{ExitCode: 0}, "anonymous", types.AuthModeNone); w.Code != http.StatusOK {
+		t.Errorf("expected 200 completing in none-mode, got %d", w.Code)
+	}
+}
+
+func TestWebSocketOutputOnlyFromHostRecord(t *testing.T) {
+	cfg := &config.Config{RequireApproval: false, MaxOutputBuffer: 1024 * 1024}
+	server := NewServer(":0", cfg)
+	ts := httptest.NewServer(server.Handler())
+	defer ts.Close()
+
+	sessionID := "test-ws-output-host-only"
+	if _, err := server.store.Create(&sessionID, nil, cfg, ""); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	attackerConn, _, err := newTestWSClient(t, ts, sessionID, "attacker-client")
+	if err != nil {
+		t.Fatalf("attacker dial: %v", err)
+	}
+	defer attackerConn.Close()
+	hostConn, _, err := newTestWSClient(t, ts, sessionID, types.HostClientID)
+	if err != nil {
+		t.Fatalf("host dial: %v", err)
+	}
+	defer hostConn.Close()
+	time.Sleep(100 * time.Millisecond)
+
+	// Observe delivery through an approved viewer's poll queue: output
+	// appended by anyone other than the host must never appear there.
+	viewer := registerClientAuth(t, server, sessionID, "anonymous", types.AuthModeNone)
+	viewerPoll := func() int {
+		w := serveWithAuth(t, server, http.MethodGet,
+			fmt.Sprintf("/sessions/%s/%d/poll?client_id=%s", sessionID, types.WSMessageOutput, viewer.ClientID), nil, "anonymous", types.AuthModeNone)
+		if w.Code != http.StatusOK {
+			t.Fatalf("viewer poll: expected 200, got %d", w.Code)
+		}
+		var pollResp types.PollResponse
+		if err := json.NewDecoder(w.Body).Decode(&pollResp); err != nil {
+			t.Fatalf("decode poll: %v", err)
+		}
+		return len(pollResp.Elements)
+	}
+
+	if err := attackerConn.WriteJSON(types.WSMessage{Type: types.WSMessageOutput,
+		Message: mustMarshalJSON(t, types.OutputChunk{Stream: types.StreamStdout, Data: []byte("FAKE-WS-OUTPUT")})}); err != nil {
+		t.Fatalf("attacker write: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := viewerPoll(); n != 0 {
+		t.Errorf("expected non-host WebSocket output to be rejected, viewer got %d chunks", n)
+	}
+
+	if err := hostConn.WriteJSON(types.WSMessage{Type: types.WSMessageOutput,
+		Message: mustMarshalJSON(t, types.OutputChunk{Stream: types.StreamStdout, Data: []byte("real output")})}); err != nil {
+		t.Fatalf("host write: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && viewerPoll() == 0 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if n := viewerPoll(); n != 1 {
+		t.Errorf("expected host WebSocket output to reach viewer, got %d chunks", n)
 	}
 }
 

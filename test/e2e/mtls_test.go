@@ -39,7 +39,7 @@ func mtlsServer(t *testing.T, dir string) (serverURL, serverCAFile, clientCAFile
 		t.Fatalf("generate client CA: %v", err)
 	}
 
-	cfg := &config.Config{RequireApproval: false, MaxOutputBuffer: 1024}
+	cfg := &config.Config{RequireApproval: false, MaxOutputBuffer: 1024, Auth: config.AuthConfig{Mode: types.AuthModeMTLS}}
 	srv := server.NewServer("127.0.0.1:0", cfg)
 
 	tlsCfg, err := tlsconfig.BuildServerTLSConfig(serverCert, serverKey, clientCAcert, types.AuthModeMTLS)
@@ -62,25 +62,25 @@ func mtlsServer(t *testing.T, dir string) (serverURL, serverCAFile, clientCAFile
 	return "https://" + addr, serverCAcert, clientCAcert
 }
 
-func TestMTLSClientWithValidCert(t *testing.T) {
-	dir := t.TempDir()
-	serverURL, serverCAFile, clientCAFile := mtlsServer(t, dir)
-
-	// Generate a valid client cert.
+func mtlsClient(t *testing.T, dir, serverURL, serverCAFile, clientCAFile, cn string) *http.Client {
+	t.Helper()
 	clientCAkey := filepath.Join(dir, "client-ca.key")
-	clientCert := filepath.Join(dir, "client.crt")
-	clientKey := filepath.Join(dir, "client.key")
-	if err := tlsconfig.GenerateSignedCert("test-client", clientCert, clientKey, clientCAFile, clientCAkey, nil, nil); err != nil {
+	clientCert := filepath.Join(dir, cn+".crt")
+	clientKey := filepath.Join(dir, cn+".key")
+	if err := tlsconfig.GenerateSignedCert(cn, clientCert, clientKey, clientCAFile, clientCAkey, nil, nil); err != nil {
 		t.Fatalf("generate client cert: %v", err)
 	}
-
 	clientTLSCfg, err := tlsconfig.BuildClientTLSConfig(clientCert, clientKey, serverCAFile, false, types.AuthModeMTLS)
 	if err != nil {
 		t.Fatalf("build client TLS: %v", err)
 	}
-	httpClient := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: clientTLSCfg},
-	}
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: clientTLSCfg}}
+}
+
+func TestMTLSHostCanListSessions(t *testing.T) {
+	dir := t.TempDir()
+	serverURL, serverCAFile, clientCAFile := mtlsServer(t, dir)
+	httpClient := mtlsClient(t, dir, serverURL, serverCAFile, clientCAFile, "host")
 
 	resp, err := httpClient.Get(serverURL + "/sessions")
 	if err != nil {
@@ -88,7 +88,22 @@ func TestMTLSClientWithValidCert(t *testing.T) {
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Errorf("expected 200, got %d", resp.StatusCode)
+		t.Errorf("expected 200 for host, got %d", resp.StatusCode)
+	}
+}
+
+func TestMTLSNonHostCannotListSessions(t *testing.T) {
+	dir := t.TempDir()
+	serverURL, serverCAFile, clientCAFile := mtlsServer(t, dir)
+	httpClient := mtlsClient(t, dir, serverURL, serverCAFile, clientCAFile, "test-client")
+
+	resp, err := httpClient.Get(serverURL + "/sessions")
+	if err != nil {
+		t.Fatalf("GET /sessions: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("expected 403 for non-host listing sessions, got %d", resp.StatusCode)
 	}
 }
 
