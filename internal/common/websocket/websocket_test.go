@@ -274,6 +274,48 @@ func TestCloseCancelsReconnectionLoop(t *testing.T) {
 	}
 }
 
+// TestCloseRacingStartReconnectLoop exercises Close racing with a
+// disconnect-driven reconnect loop. Under -race this caught an unsynchronized
+// write of reconnectCancel in startReconnectLoop vs its read in Close; a loop
+// started after Close must also be cancelled rather than leaked.
+func TestCloseRacingStartReconnectLoop(t *testing.T) {
+	for i := 0; i < 25; i++ {
+		p := &WebSocketPipe{
+			send:              make(chan []byte, 10),
+			done:              make(chan struct{}),
+			closeSignal:       make(chan struct{}),
+			reconnectURL:      "ws://nonexistent:8080/ws/test",
+			reconnectInterval: 10 * time.Millisecond,
+			reconnectTimeout:  10 * time.Millisecond,
+			maxQueueLength:    10,
+			messageQueue:      make([][]byte, 0, 10),
+			startCtx:          context.Background(),
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				p.startReconnectLoop()
+			}
+		}()
+
+		if err := p.Close(); err != nil {
+			t.Fatalf("iteration %d: Close: %v", i, err)
+		}
+		wg.Wait()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for p.reconnecting.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if p.reconnecting.Load() {
+			t.Fatalf("iteration %d: reconnect loop still running after Close", i)
+		}
+	}
+}
+
 // ============================================================================
 // Send Tests with Queueing
 // ============================================================================

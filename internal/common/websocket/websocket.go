@@ -303,7 +303,20 @@ func (p *WebSocketPipe) startReconnectLoop() {
 	}
 
 	ctx, cancel := context.WithCancel(p.startCtx)
+	p.mu.Lock()
+	select {
+	case <-p.done:
+		// Close already ran (and would have missed cancelling a loop
+		// started after it). Do not start a loop that would never be
+		// cancelled: its context derives from startCtx, not done.
+		p.mu.Unlock()
+		cancel()
+		p.reconnecting.Store(false)
+		return
+	default:
+	}
 	p.reconnectCancel = cancel
+	p.mu.Unlock()
 
 	go func() {
 		defer func() {
