@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"sync"
 	"testing"
 
@@ -178,6 +179,28 @@ func TestGetSessionNotFound(t *testing.T) {
 	_, err := store.Get("nonexistent-id")
 	if err == nil {
 		t.Fatal("expected error for nonexistent session")
+	}
+}
+
+func TestCreateSessionWithDuplicateIDRejected(t *testing.T) {
+	store := NewStore(1024)
+	customID := "duplicate-session-123"
+
+	first, err := store.Create(&customID, nil, &config.Config{MaxOutputBuffer: 1024}, "original")
+	if err != nil {
+		t.Fatalf("first Create failed: %v", err)
+	}
+
+	if _, err := store.Create(&customID, nil, &config.Config{MaxOutputBuffer: 1024}, "hijacked"); !errors.Is(err, ErrSessionExists) {
+		t.Errorf("expected ErrSessionExists for duplicate ID, got %v", err)
+	}
+
+	got, err := store.Get(customID)
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if got != first || got.Info.Name != "original" {
+		t.Error("duplicate Create must not replace the existing session")
 	}
 }
 

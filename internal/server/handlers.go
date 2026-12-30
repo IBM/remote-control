@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -37,6 +38,9 @@ func (s *Server) handleCreateSession(req types.CreateSessionRequest, conn *webso
 	}
 	sess, err := s.store.Create(inputId, conn, s.cfg, req.Name)
 	if err != nil {
+		if errors.Is(err, session.ErrSessionExists) {
+			return http.StatusConflict, types.ErrorResponse{Error: err.Error()}
+		}
 		return http.StatusInternalServerError, types.ErrorResponse{Error: err.Error()}
 	}
 	return http.StatusCreated, sess.Info

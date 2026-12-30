@@ -33,6 +33,10 @@ func (s *Store) Create(id *string, conn *websocket.Conn, cfg *config.Config, nam
 	sess := newSession(*id, conn, cfg, name)
 
 	s.mu.Lock()
+	if _, exists := s.sessions[*id]; exists {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrSessionExists, *id)
+	}
 	s.sessions[*id] = sess
 	s.mu.Unlock()
 

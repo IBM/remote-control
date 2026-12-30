@@ -40,6 +40,9 @@ func (s *Server) registerRoutes() {
 /* --- Routes --------------------------------------------------------------- */
 
 func (s *Server) handleCreateSessionRoute(w http.ResponseWriter, r *http.Request) {
+	if !requireHost(w, r, "only the host may create sessions") {
+		return
+	}
 	var req types.CreateSessionRequest
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, types.ErrorResponse{Error: "invalid json"})
@@ -50,6 +53,9 @@ func (s *Server) handleCreateSessionRoute(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleListSessionsRoute(w http.ResponseWriter, r *http.Request) {
+	if !requireHost(w, r, "only the host may list sessions") {
+		return
+	}
 	status, resp := s.handleListSessions()
 	writeJSON(w, status, resp)
 }
@@ -60,6 +66,9 @@ func (s *Server) handleGetSessionRoute(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteSessionRoute(w http.ResponseWriter, r *http.Request) {
+	if !requireHost(w, r, "only the host may delete sessions") {
+		return
+	}
 	if status, resp := s.handleDeleteSession(r.PathValue("id")); nil != resp {
 		writeJSON(w, status, resp)
 	} else {
@@ -68,6 +77,9 @@ func (s *Server) handleDeleteSessionRoute(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handlePatchSessionRoute(w http.ResponseWriter, r *http.Request) {
+	if !requireHost(w, r, "only the host may complete sessions") {
+		return
+	}
 	id := r.PathValue("id")
 	var req types.PatchSessionRequest
 	if err := readJSON(r, &req); err != nil {
@@ -80,10 +92,13 @@ func (s *Server) handlePatchSessionRoute(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAppendOutputRoute(w http.ResponseWriter, r *http.Request) {
-
+	if !requireHost(w, r, "only the host may append output") {
+		return
+	}
 	var req types.OutputChunk
 	if err := readJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, types.ErrorResponse{Error: "invalid body"})
+		return
 	}
 
 	if status, resp := s.handleAppendOutput(r.PathValue("id"), req, nil); nil != resp {
@@ -91,6 +106,19 @@ func (s *Server) handleAppendOutputRoute(w http.ResponseWriter, r *http.Request)
 	} else {
 		w.WriteHeader(status)
 	}
+}
+
+// requireHost verifies that the authenticated caller is the host identity
+// (the reserved "host" principal). With no auth context or in AuthModeNone
+// there is no authenticated identity to check, so the request is allowed
+// (matching the existing approve/deny guards). On failure, a 403 is written
+// and false is returned.
+func requireHost(w http.ResponseWriter, r *http.Request, message string) bool {
+	if authCtx := GetAuthContext(r); authCtx != nil && authCtx.Mode != types.AuthModeNone && authCtx.ClientID != types.HostClientID {
+		writeJSON(w, http.StatusForbidden, types.ErrorResponse{Error: "forbidden: " + message})
+		return false
+	}
+	return true
 }
 
 // authOwner returns the authenticated principal for the request, or "" when
@@ -211,9 +239,7 @@ func (s *Server) handleRegisterClientRoute(w http.ResponseWriter, r *http.Reques
 // handleApproveClient handles POST /sessions/{id}/clients/{cid}/approve.
 func (s *Server) handleApproveClientRoute(w http.ResponseWriter, r *http.Request) {
 	// Only the host may approve clients.
-	authCtx := GetAuthContext(r)
-	if authCtx != nil && authCtx.Mode != types.AuthModeNone && authCtx.ClientID != types.HostClientID {
-		writeJSON(w, http.StatusForbidden, types.ErrorResponse{Error: "forbidden: only the host may approve clients"})
+	if !requireHost(w, r, "only the host may approve clients") {
 		return
 	}
 
@@ -236,9 +262,7 @@ func (s *Server) handleApproveClientRoute(w http.ResponseWriter, r *http.Request
 // handleDenyClient handles POST /sessions/{id}/clients/{cid}/deny.
 func (s *Server) handleDenyClientRoute(w http.ResponseWriter, r *http.Request) {
 	// Only the host may deny clients.
-	authCtx := GetAuthContext(r)
-	if authCtx != nil && authCtx.Mode != types.AuthModeNone && authCtx.ClientID != types.HostClientID {
-		writeJSON(w, http.StatusForbidden, types.ErrorResponse{Error: "forbidden: only the host may deny clients"})
+	if !requireHost(w, r, "only the host may deny clients") {
 		return
 	}
 	if status, resp := s.handleDenyClient(r.PathValue("id"), r.PathValue("cid")); nil == resp {

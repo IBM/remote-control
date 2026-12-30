@@ -93,8 +93,17 @@ func (s *Server) handleServerMessage(msg types.WSMessage, client *session.Sessio
 
 /* -- Handlers -------------------------------------------------------------- */
 
-// handleAppendOutputWS processes output append messages via WebSocket
+// handleAppendOutputWS processes output append messages via WebSocket.
+// Output always comes from the host: only the connection registered under
+// the reserved host identity may append output. Non-host connections are
+// rejected here regardless of auth mode, since the host connection is
+// always registered as types.HostClientID and viewers never legitimately
+// send WSMessageOutput. (Claiming the host identity at upgrade time is
+// already restricted to the host principal in handleWebSocket.)
 func (s *Server) handleAppendOutputWS(msg types.WSMessage, client *session.SessionClient, sessionID, clientID string) error {
+	if clientID != types.HostClientID {
+		return fmt.Errorf("forbidden: only the host may append output")
+	}
 	var payload types.OutputChunk
 	wsHandlerCh.Log(alog.DEBUG4, "Unwrapping message: %s", msg.Message)
 	if err := json.Unmarshal(msg.Message, &payload); err != nil {
